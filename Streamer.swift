@@ -96,6 +96,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let motion = CMMotionManager()
     private let ciContext = CIContext()
     private var sessionConfigured = false
+    private var arKitActive = false
     private var statsTimer: Timer?
     private var arLastPosition = SIMD3<Double>(repeating: 0)
     private var arLastTimestamp: TimeInterval?
@@ -134,7 +135,10 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
         startMotion()
         startARKit()
-        camQueue.async { [weak self] in self?.session.startRunning() }
+        camQueue.async { [weak self] in
+            guard let self = self, !self.arKitActive else { return }
+            self.session.startRunning()
+        }
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.updateStats()
@@ -148,6 +152,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         guard running else { return }
         motion.stopDeviceMotionUpdates()
         arSession.pause()
+        arKitActive = false
         camQueue.async { [weak self] in self?.session.stopRunning() }
         statsTimer?.invalidate()
         statsTimer = nil
@@ -336,6 +341,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         arSession.delegate = self
         arSession.delegateQueue = camQueue
         arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+        arKitActive = true
         depthAvailable = true
     }
 
@@ -354,6 +360,31 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         case .limited: confidence = 0.5
         case .notAvailable: confidence = 0.0
         @unknown default: confidence = 0.0
+        }
+
+        // ARKit owns the camera while world tracking is active, so use its
+        // captured image for RGB and its calibrated intrinsics as well.
+        let imageBuffer = frame.capturedImage
+        let imageWidth = CVPixelBufferGetWidth(imageBuffer)
+        let imageHeight = CVPixelBufferGetHeight(imageBuffer)
+        let cameraMatrix = frame.camera.intrinsics
+        let intrinsics: [Float] = [
+            cameraMatrix.columns.0.x, cameraMatrix.columns.1.x, cameraMatrix.columns.2.x,
+            cameraMatrix.columns.0.y, cameraMatrix.columns.1.y, cameraMatrix.columns.2.y,
+            cameraMatrix.columns.0.z, cameraMatrix.columns.1.z, cameraMatrix.columns.2.z,
+        ]
+        let image = CIImage(cvPixelBuffer: imageBuffer)
+        let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): Self.jpegQuality]
+        if let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+           let jpeg = ciContext.jpegRepresentation(of: image, colorSpace: colorSpace, options: options),
+           pendingFrames.get() < Self.maxPendingFrames {
+            var rgbPayload = Data(capacity: 44 + jpeg.count)
+            rgbPayload.appendInt(UInt32(imageWidth))
+            rgbPayload.appendInt(UInt32(imageHeight))
+            for value in intrinsics { rgbPayload.appendFloat(value) }
+            rgbPayload.append(jpeg)
+            pendingFrames.add()
+            send(.frame, ts: frame.timestamp, payload: rgbPayload, isFrame: true)
         }
 
         var odom = Data(capacity: 11 * 8)
@@ -377,7 +408,10 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         payload.appendInt(UInt32(width))
         payload.appendInt(UInt32(height))
         for index in 0..<count { payload.appendFloat(values[index]) }
-        send(.depth, ts: frame.timestamp, payload: payload)
+        if pendingFrames.get() < Self.maxPendingFrames {
+            pendingFrames.add()
+            send(.depth, ts: frame.timestamp, payload: payload, isFrame: true)
+        }
 
         guard let confidenceMap = depthData.confidenceMap else { return }
         CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
