@@ -5,7 +5,7 @@ Start the USB port forward first (separate terminal):
     pymobiledevice3 usbmux forward 5555 5555
 Then:
     python receiver.py            # live view
-    python receiver.py --out run1 # also record frames + imu.csv
+    python receiver.py --out run1 # record rgb.mp4, depth/, and sensor CSVs
 """
 import argparse
 import json
@@ -53,12 +53,17 @@ def connect(host, port):
 
 def stream(sock, out_dir):
     imu_file = None
+    odom_file = None
+    camera_file = None
+    video = None
     if out_dir:
-        os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
+        os.makedirs(os.path.join(out_dir, "depth"), exist_ok=True)
         imu_file = open(os.path.join(out_dir, "imu.csv"), "w")
         imu_file.write(IMU_COLS + "\n")
-        with open(os.path.join(out_dir, "odometry.csv"), "w") as f:
-            f.write("ts,px,py,pz,vx,vy,vz,q_x,q_y,q_z,q_w\n")
+        odom_file = open(os.path.join(out_dir, "odometry.csv"), "w")
+        odom_file.write("ts,px,py,pz,vx,vy,vz,q_x,q_y,q_z,q_w\n")
+        camera_file = open(os.path.join(out_dir, "camera_matrix.csv"), "w")
+        camera_file.write("ts,k00,k01,k02,k10,k11,k12,k20,k21,k22\n")
 
     n_imu = n_frames = 0
     last_print = time.time()
@@ -82,11 +87,21 @@ def stream(sock, out_dir):
                 w, h, *k = FRAME_HDR.unpack_from(payload)
                 jpeg = payload[FRAME_HDR.size:]
                 n_frames += 1
-                if out_dir:
-                    with open(os.path.join(out_dir, "frames", f"{ts:.6f}.jpg"), "wb") as f:
-                        f.write(jpeg)
+                if camera_file:
+                    camera_file.write(f"{ts:.6f}," + ",".join(f"{v:.8f}" for v in k) + "\n")
                 img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
                 if img is not None:
+                    if out_dir and video is None:
+                        video = cv2.VideoWriter(
+                            os.path.join(out_dir, "rgb.mp4"),
+                            cv2.VideoWriter_fourcc(*"mp4v"),
+                            30.0,
+                            (w, h),
+                        )
+                        if not video.isOpened():
+                            raise OSError("could not open rgb.mp4 for writing")
+                    if video:
+                        video.write(img)
                     cv2.putText(img, fps_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
                                 0.9, (0, 255, 0), 2)
                     cv2.imshow("StreamCam", img)
@@ -97,15 +112,14 @@ def stream(sock, out_dir):
                 w, h = struct.unpack_from("<II", payload)
                 depth = np.frombuffer(payload, dtype="<f4", offset=8, count=w * h).reshape((h, w))
                 if out_dir:
-                    np.save(os.path.join(out_dir, f"{ts:.6f}.depth.npy"), depth)
+                    np.save(os.path.join(out_dir, "depth", f"{ts:.6f}.npy"), depth)
 
             elif ptype == T_ODOM:
                 if len(payload) != ODOM.size:
                     raise ValueError(f"bad odometry payload length: {len(payload)}")
                 odom = ODOM.unpack(payload)
-                if out_dir:
-                    with open(os.path.join(out_dir, "odometry.csv"), "a") as f:
-                        f.write(f"{ts:.6f}," + ",".join(f"{v:.8f}" for v in odom) + "\n")
+                if odom_file:
+                    odom_file.write(f"{ts:.6f}," + ",".join(f"{v:.8f}" for v in odom) + "\n")
 
             now = time.time()
             if now - last_print >= 1.0:
@@ -115,8 +129,14 @@ def stream(sock, out_dir):
                 n_imu = n_frames = 0
                 last_print = now
     finally:
+        if video:
+            video.release()
         if imu_file:
             imu_file.close()
+        if odom_file:
+            odom_file.close()
+        if camera_file:
+            camera_file.close()
 
 
 def main():
