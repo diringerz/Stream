@@ -379,7 +379,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         for index in 0..<count { payload.appendFloat(values[index]) }
         send(.depth, ts: frame.timestamp, payload: payload)
 
-        let confidenceMap = depthData.confidenceMap
+        guard let confidenceMap = depthData.confidenceMap else { return }
         CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly) }
         guard let confidenceBase = CVPixelBufferGetBaseAddress(confidenceMap) else { return }
@@ -390,7 +390,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         var confidencePayload = Data(capacity: 8 + confidenceCount)
         confidencePayload.appendInt(UInt32(confidenceWidth))
         confidencePayload.appendInt(UInt32(confidenceHeight))
-        confidencePayload.append(contentsOf: UnsafeBufferPointer(start: confidenceValues, count: confidenceCount))
+        confidencePayload.append(Data(bytes: confidenceValues, count: confidenceCount))
         send(.confidence, ts: frame.timestamp, payload: confidencePayload)
     }
 
