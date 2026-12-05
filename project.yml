@@ -17,6 +17,7 @@ targets:
       - StreamCamApp.swift
       - Streamer.swift
     info:
+      path: Info.plist
       properties:
         CFBundleDisplayName: StreamCam
         NSCameraUsageDescription: Streams live camera frames to your computer over USB.
