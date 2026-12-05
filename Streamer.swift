@@ -21,6 +21,7 @@ import UIKit
 //                    unavailable) | JPEG bytes
 //   type 3  depth  payload = u32 width | u32 height | width*height x f32 depth in metres
 //   type 4  odom   payload = 6 x f64 position/velocity | 4 x f64 quaternion | f64 confidence
+//   type 5  confidence payload = u32 width | u32 height | width*height x u8 confidence map
 //
 // Camera and IMU timestamps share the same clock (host time, seconds since boot).
 
@@ -30,6 +31,7 @@ enum PacketType: UInt8 {
     case frame = 2
     case depth = 3
     case odometry = 4
+    case confidence = 5
 }
 
 extension Data {
@@ -376,6 +378,20 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         payload.appendInt(UInt32(height))
         for index in 0..<count { payload.appendFloat(values[index]) }
         send(.depth, ts: frame.timestamp, payload: payload)
+
+        let confidenceMap = depthData.confidenceMap
+        CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly) }
+        guard let confidenceBase = CVPixelBufferGetBaseAddress(confidenceMap) else { return }
+        let confidenceWidth = CVPixelBufferGetWidth(confidenceMap)
+        let confidenceHeight = CVPixelBufferGetHeight(confidenceMap)
+        let confidenceCount = confidenceWidth * confidenceHeight
+        let confidenceValues = confidenceBase.bindMemory(to: UInt8.self, capacity: confidenceCount)
+        var confidencePayload = Data(capacity: 8 + confidenceCount)
+        confidencePayload.appendInt(UInt32(confidenceWidth))
+        confidencePayload.appendInt(UInt32(confidenceHeight))
+        confidencePayload.append(contentsOf: UnsafeBufferPointer(start: confidenceValues, count: confidenceCount))
+        send(.confidence, ts: frame.timestamp, payload: confidencePayload)
     }
 
     private func startMotion() {
@@ -468,6 +484,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             "imu_hz": Self.imuHz,
             "depth": AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil,
             "depth_format": "u32 width | u32 height | float32 metres[]",
+            "confidence_format": "u32 width | u32 height | uint8 confidence[]",
             "odometry_source": "ARKit world tracking with LiDAR scene depth",
             "odometry_fields": ["px", "py", "pz", "vx", "vy", "vz", "q_x", "q_y", "q_z", "q_w", "confidence"],
             "clock": "seconds since boot (shared by camera and IMU)",

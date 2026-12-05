@@ -23,7 +23,7 @@ FRAME_HDR = struct.Struct("<II9f")    # width, height, 3x3 intrinsics (row-major
 IMU = struct.Struct("<13d")
 ODOM = struct.Struct("<11d")
 
-T_META, T_IMU, T_FRAME, T_DEPTH, T_ODOM = 0, 1, 2, 3, 4
+T_META, T_IMU, T_FRAME, T_DEPTH, T_ODOM, T_CONFIDENCE = 0, 1, 2, 3, 4, 5
 
 IMU_COLS = ("ts,rot_x,rot_y,rot_z,uacc_x,uacc_y,uacc_z,"
             "grav_x,grav_y,grav_z,q_x,q_y,q_z,q_w")
@@ -58,6 +58,7 @@ def stream(sock, out_dir):
     video = None
     if out_dir:
         os.makedirs(os.path.join(out_dir, "depth"), exist_ok=True)
+        os.makedirs(os.path.join(out_dir, "confidence"), exist_ok=True)
         imu_file = open(os.path.join(out_dir, "imu.csv"), "w")
         imu_file.write(IMU_COLS + "\n")
         odom_file = open(os.path.join(out_dir, "odometry.csv"), "w")
@@ -113,6 +114,12 @@ def stream(sock, out_dir):
                 depth = np.frombuffer(payload, dtype="<f4", offset=8, count=w * h).reshape((h, w))
                 if out_dir:
                     np.save(os.path.join(out_dir, "depth", f"{ts:.6f}.npy"), depth)
+
+            elif ptype == T_CONFIDENCE:
+                w, h = struct.unpack_from("<II", payload)
+                confidence = np.frombuffer(payload, dtype=np.uint8, offset=8, count=w * h).reshape((h, w))
+                if out_dir:
+                    np.save(os.path.join(out_dir, "confidence", f"{ts:.6f}.npy"), confidence)
 
             elif ptype == T_ODOM:
                 if len(payload) != ODOM.size:
