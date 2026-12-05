@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Receive camera + IMU from the StreamCam iOS app.
+
+Start the USB port forward first (separate terminal):
+    pymobiledevice3 usbmux forward 5555 5555
+Then:
+    python receiver.py            # live view
+    python receiver.py --out run1 # also record frames + imu.csv
+"""
+import argparse
+import json
+import os
+import socket
+import struct
+import sys
+import time
+
+import cv2
+import numpy as np
+
+HEADER = struct.Struct("<BdI")        # type, timestamp, payload length
+FRAME_HDR = struct.Struct("<II9f")    # width, height, 3x3 intrinsics (row-major)
+IMU = struct.Struct("<13d")
+
+T_META, T_IMU, T_FRAME = 0, 1, 2
+
+IMU_COLS = ("ts,rot_x,rot_y,rot_z,uacc_x,uacc_y,uacc_z,"
+            "grav_x,grav_y,grav_z,q_x,q_y,q_z,q_w")
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def connect(host, port):
+    while True:
+        try:
+            s = socket.create_connection((host, port), timeout=3)
+            s.settimeout(None)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return s
+        except OSError:
+            print(f"Waiting for {host}:{port} ... (is the usbmux forward running?)")
+            time.sleep(1)
+
+
+def stream(sock, out_dir):
+    imu_file = None
+    if out_dir:
+        os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
+        imu_file = open(os.path.join(out_dir, "imu.csv"), "w")
+        imu_file.write(IMU_COLS + "\n")
+
+    n_imu = n_frames = 0
+    last_print = time.time()
+    fps_text = ""
+
+    try:
+        while True:
+            ptype, ts, length = HEADER.unpack(recv_exact(sock, HEADER.size))
+            payload = recv_exact(sock, length)
+
+            if ptype == T_META:
+                print("meta:", json.dumps(json.loads(payload), indent=2))
+
+            elif ptype == T_IMU:
+                vals = IMU.unpack(payload)
+                n_imu += 1
+                if imu_file:
+                    imu_file.write(f"{ts:.6f}," + ",".join(f"{v:.8f}" for v in vals) + "\n")
+
+            elif ptype == T_FRAME:
+                w, h, *k = FRAME_HDR.unpack_from(payload)
+                jpeg = payload[FRAME_HDR.size:]
+                n_frames += 1
+                if out_dir:
+                    with open(os.path.join(out_dir, "frames", f"{ts:.6f}.jpg"), "wb") as f:
+                        f.write(jpeg)
+                img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    cv2.putText(img, fps_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.9, (0, 255, 0), 2)
+                    cv2.imshow("StreamCam", img)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        sys.exit(0)
+
+            now = time.time()
+            if now - last_print >= 1.0:
+                dt = now - last_print
+                fps_text = f"{n_frames / dt:.0f} fps  {n_imu / dt:.0f} Hz IMU"
+                print(fps_text)
+                n_imu = n_frames = 0
+                last_print = now
+    finally:
+        if imu_file:
+            imu_file.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5555)
+    ap.add_argument("--out", help="directory to record frames and imu.csv into")
+    args = ap.parse_args()
+
+    while True:
+        sock = connect(args.host, args.port)
+        print("Connected.")
+        try:
+            stream(sock, args.out)
+        except (ConnectionError, OSError) as e:
+            print(f"Disconnected ({e}); retrying...")
+            time.sleep(1)
+        finally:
+            sock.close()
+
+
+if __name__ == "__main__":
+    main()

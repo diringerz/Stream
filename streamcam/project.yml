@@ -1,0 +1,29 @@
+name: StreamCam
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  StreamCam:
+    type: application
+    platform: iOS
+    sources:
+      - StreamCam
+    info:
+      path: StreamCam/Info.plist
+      properties:
+        CFBundleDisplayName: StreamCam
+        NSCameraUsageDescription: Streams live camera frames to your computer over USB.
+        NSMotionUsageDescription: Streams live IMU data to your computer over USB.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.streamcam
+        TARGETED_DEVICE_FAMILY: "1"

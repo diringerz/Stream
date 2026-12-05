@@ -1,0 +1,68 @@
+name: Build unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project StreamCam.xcodeproj \
+            -scheme StreamCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY='' \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM='' \
+            build 2>&1 | tee build.log
+
+      - name: Show errors only
+        if: always()
+        run: grep -E 'error:' build.log | sort -u | head -40 || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: build.log
+
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p artifacts/Payload
+          APP=$(find build/Build/Products -type d -name '*.app' -print -quit)
+          if [ -z "$APP" ]; then
+            echo 'No .app bundle was produced. See ios-build-log.'
+            exit 1
+          fi
+          cp -R "$APP" artifacts/Payload/StreamCam.app
+          (cd artifacts && zip -qry StreamCam-unsigned.ipa Payload)
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamcam-unsigned-ipa
+          path: artifacts/StreamCam-unsigned.ipa
+          if-no-files-found: error
