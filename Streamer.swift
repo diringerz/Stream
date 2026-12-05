@@ -1,4 +1,5 @@
 import AVFoundation
+import ARKit
 import CoreImage
 import CoreMotion
 import ImageIO
@@ -19,7 +20,7 @@ import UIKit
 //   type 2  frame  payload = u32 width | u32 height | 9 x f32 intrinsics (row-major, 0 if
 //                    unavailable) | JPEG bytes
 //   type 3  depth  payload = u32 width | u32 height | width*height x f32 depth in metres
-//   type 4  odom   payload = 6 x f64 position/velocity | 4 x f64 quaternion (x,y,z,w)
+//   type 4  odom   payload = 6 x f64 position/velocity | 4 x f64 quaternion | f64 confidence
 //
 // Camera and IMU timestamps share the same clock (host time, seconds since boot).
 
@@ -56,7 +57,7 @@ final class Counter {
     }
 }
 
-final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
+final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate, ARSessionDelegate {
     // Tunables
     static let port: UInt16 = 5555
     static let targetFPS: Int32 = 30
@@ -65,6 +66,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     static let maxPendingFrames = 3
 
     let session = AVCaptureSession()
+    private let arSession = ARSession()
 
     @Published private(set) var running = false
     @Published private(set) var clientConnected = false
@@ -93,9 +95,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let ciContext = CIContext()
     private var sessionConfigured = false
     private var statsTimer: Timer?
-    private var odometryPosition = SIMD3<Double>(repeating: 0)
-    private var odometryVelocity = SIMD3<Double>(repeating: 0)
-    private var odometryTimestamp: TimeInterval?
+    private var arLastPosition = SIMD3<Double>(repeating: 0)
+    private var arLastTimestamp: TimeInterval?
 
     private let camCount = Counter()
     private let imuCount = Counter()
@@ -130,6 +131,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             return
         }
         startMotion()
+        startARKit()
         camQueue.async { [weak self] in self?.session.startRunning() }
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -143,6 +145,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func stop() {
         guard running else { return }
         motion.stopDeviceMotionUpdates()
+        arSession.pause()
         camQueue.async { [weak self] in self?.session.stopRunning() }
         statsTimer?.invalidate()
         statsTimer = nil
@@ -314,31 +317,77 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
     // MARK: IMU
 
+    private func startARKit() {
+        guard ARWorldTrackingConfiguration.isSupported else {
+            message = "ARKit world tracking unavailable"
+            return
+        }
+        let configuration = ARWorldTrackingConfiguration()
+        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
+            message = "LiDAR scene depth unavailable"
+            return
+        }
+        configuration.frameSemantics.insert(.sceneDepth)
+        configuration.videoFormat = ARWorldTrackingConfiguration.supportedVideoFormats
+            .first(where: { $0.imageResolution.width == 1280 && $0.imageResolution.height == 720 })
+            ?? ARWorldTrackingConfiguration.supportedVideoFormats.first!
+        arSession.delegate = self
+        arSession.delegateQueue = camQueue
+        arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+        depthAvailable = true
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard clientReady.get() == 1 else { return }
+        let transform = frame.camera.transform
+        let position = SIMD3<Double>(Double(transform.columns.3.x), Double(transform.columns.3.y), Double(transform.columns.3.z))
+        let dt = arLastTimestamp.map { max(0.0001, frame.timestamp - $0) } ?? 0.0
+        let velocity = dt > 0 ? (position - arLastPosition) / dt : SIMD3<Double>(repeating: 0)
+        arLastPosition = position
+        arLastTimestamp = frame.timestamp
+        let quaternion = simd_quatf(transform).vector
+        let confidence: Double
+        switch frame.camera.trackingState {
+        case .normal: confidence = 1.0
+        case .limited: confidence = 0.5
+        case .notAvailable: confidence = 0.0
+        @unknown default: confidence = 0.0
+        }
+
+        var odom = Data(capacity: 11 * 8)
+        for value in [position.x, position.y, position.z, velocity.x, velocity.y, velocity.z,
+                      Double(quaternion.x), Double(quaternion.y), Double(quaternion.z), Double(quaternion.w),
+                      confidence] {
+            odom.appendDouble(value)
+        }
+        send(.odometry, ts: frame.timestamp, payload: odom)
+
+        guard let depthData = frame.sceneDepth else { return }
+        let map = depthData.depthMap
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return }
+        let width = CVPixelBufferGetWidth(map)
+        let height = CVPixelBufferGetHeight(map)
+        let count = width * height
+        let values = base.bindMemory(to: Float32.self, capacity: count)
+        var payload = Data(capacity: 8 + count * MemoryLayout<Float32>.size)
+        payload.appendInt(UInt32(width))
+        payload.appendInt(UInt32(height))
+        for index in 0..<count { payload.appendFloat(values[index]) }
+        send(.depth, ts: frame.timestamp, payload: payload)
+    }
+
     private func startMotion() {
         guard motion.isDeviceMotionAvailable else {
             message = "Device motion unavailable"
             return
         }
         motion.deviceMotionUpdateInterval = 1.0 / Self.imuHz
-        odometryPosition = SIMD3<Double>(repeating: 0)
-        odometryVelocity = SIMD3<Double>(repeating: 0)
-        odometryTimestamp = nil
         motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: imuQueue) { [weak self] dm, _ in
             guard let self = self, let dm = dm else { return }
             self.imuCount.add()
             guard self.clientReady.get() == 1 else { return }
-
-            let dt = self.odometryTimestamp.map { max(0, min(dm.timestamp - $0, 0.1)) } ?? 0
-            let a = dm.userAcceleration
-            let r = dm.attitude.rotationMatrix
-            let worldAcceleration = SIMD3<Double>(
-                (Double(r.m11) * a.x + Double(r.m12) * a.y + Double(r.m13) * a.z) * 9.80665,
-                (Double(r.m21) * a.x + Double(r.m22) * a.y + Double(r.m23) * a.z) * 9.80665,
-                (Double(r.m31) * a.x + Double(r.m32) * a.y + Double(r.m33) * a.z) * 9.80665
-            )
-            self.odometryPosition += self.odometryVelocity * dt + 0.5 * worldAcceleration * dt * dt
-            self.odometryVelocity += worldAcceleration * dt
-            self.odometryTimestamp = dm.timestamp
 
             var p = Data(capacity: 13 * 8)
             p.appendDouble(dm.rotationRate.x)
@@ -357,14 +406,6 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             // CMDeviceMotion.timestamp is seconds since boot, same clock as camera PTS.
             self.send(.imu, ts: dm.timestamp, payload: p)
 
-            var odom = Data(capacity: 10 * 8)
-            for value in [self.odometryPosition.x, self.odometryPosition.y, self.odometryPosition.z,
-                          self.odometryVelocity.x, self.odometryVelocity.y, self.odometryVelocity.z,
-                          dm.attitude.quaternion.x, dm.attitude.quaternion.y,
-                          dm.attitude.quaternion.z, dm.attitude.quaternion.w] {
-                odom.appendDouble(value)
-            }
-            self.send(.odometry, ts: dm.timestamp, payload: odom)
         }
     }
 
@@ -427,7 +468,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             "imu_hz": Self.imuHz,
             "depth": AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil,
             "depth_format": "u32 width | u32 height | float32 metres[]",
-            "odometry_fields": ["px", "py", "pz", "vx", "vy", "vz", "q_x", "q_y", "q_z", "q_w"],
+            "odometry_source": "ARKit world tracking with LiDAR scene depth",
+            "odometry_fields": ["px", "py", "pz", "vx", "vy", "vz", "q_x", "q_y", "q_z", "q_w", "confidence"],
             "clock": "seconds since boot (shared by camera and IMU)",
             "imu_fields": [
                 "rot_x", "rot_y", "rot_z",

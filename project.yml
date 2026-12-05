@@ -22,6 +22,7 @@ targets:
         CFBundleDisplayName: StreamCam
         NSCameraUsageDescription: Streams live camera frames to your computer over USB.
         NSMotionUsageDescription: Streams live IMU data to your computer over USB.
+        NSWorldSensingUsageDescription: Uses LiDAR and world tracking to estimate camera motion.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

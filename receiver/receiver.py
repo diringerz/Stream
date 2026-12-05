@@ -21,7 +21,7 @@ import numpy as np
 HEADER = struct.Struct("<BdI")        # type, timestamp, payload length
 FRAME_HDR = struct.Struct("<II9f")    # width, height, 3x3 intrinsics (row-major)
 IMU = struct.Struct("<13d")
-ODOM = struct.Struct("<10d")
+ODOM = struct.Struct("<11d")
 
 T_META, T_IMU, T_FRAME, T_DEPTH, T_ODOM = 0, 1, 2, 3, 4
 
@@ -61,7 +61,7 @@ def stream(sock, out_dir):
         imu_file = open(os.path.join(out_dir, "imu.csv"), "w")
         imu_file.write(IMU_COLS + "\n")
         odom_file = open(os.path.join(out_dir, "odometry.csv"), "w")
-        odom_file.write("ts,px,py,pz,vx,vy,vz,q_x,q_y,q_z,q_w\n")
+        odom_file.write("ts,px,py,pz,vx,vy,vz,q_x,q_y,q_z,q_w,confidence\n")
         camera_file = open(os.path.join(out_dir, "camera_matrix.csv"), "w")
         camera_file.write("ts,k00,k01,k02,k10,k11,k12,k20,k21,k22\n")
 
