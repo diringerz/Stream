@@ -21,8 +21,9 @@ import numpy as np
 HEADER = struct.Struct("<BdI")        # type, timestamp, payload length
 FRAME_HDR = struct.Struct("<II9f")    # width, height, 3x3 intrinsics (row-major)
 IMU = struct.Struct("<13d")
+ODOM = struct.Struct("<10d")
 
-T_META, T_IMU, T_FRAME = 0, 1, 2
+T_META, T_IMU, T_FRAME, T_DEPTH, T_ODOM = 0, 1, 2, 3, 4
 
 IMU_COLS = ("ts,rot_x,rot_y,rot_z,uacc_x,uacc_y,uacc_z,"
             "grav_x,grav_y,grav_z,q_x,q_y,q_z,q_w")
@@ -56,6 +57,8 @@ def stream(sock, out_dir):
         os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
         imu_file = open(os.path.join(out_dir, "imu.csv"), "w")
         imu_file.write(IMU_COLS + "\n")
+        with open(os.path.join(out_dir, "odometry.csv"), "w") as f:
+            f.write("ts,px,py,pz,vx,vy,vz,q_x,q_y,q_z,q_w\n")
 
     n_imu = n_frames = 0
     last_print = time.time()
@@ -89,6 +92,20 @@ def stream(sock, out_dir):
                     cv2.imshow("StreamCam", img)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         sys.exit(0)
+
+            elif ptype == T_DEPTH:
+                w, h = struct.unpack_from("<II", payload)
+                depth = np.frombuffer(payload, dtype="<f4", offset=8, count=w * h).reshape((h, w))
+                if out_dir:
+                    np.save(os.path.join(out_dir, f"{ts:.6f}.depth.npy"), depth)
+
+            elif ptype == T_ODOM:
+                if len(payload) != ODOM.size:
+                    raise ValueError(f"bad odometry payload length: {len(payload)}")
+                odom = ODOM.unpack(payload)
+                if out_dir:
+                    with open(os.path.join(out_dir, "odometry.csv"), "a") as f:
+                        f.write(f"{ts:.6f}," + ",".join(f"{v:.8f}" for v in odom) + "\n")
 
             now = time.time()
             if now - last_print >= 1.0:

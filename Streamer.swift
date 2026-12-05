@@ -18,6 +18,8 @@ import UIKit
 //                    attitude quaternion x,y,z,w
 //   type 2  frame  payload = u32 width | u32 height | 9 x f32 intrinsics (row-major, 0 if
 //                    unavailable) | JPEG bytes
+//   type 3  depth  payload = u32 width | u32 height | width*height x f32 depth in metres
+//   type 4  odom   payload = 6 x f64 position/velocity | 4 x f64 quaternion (x,y,z,w)
 //
 // Camera and IMU timestamps share the same clock (host time, seconds since boot).
 
@@ -25,6 +27,8 @@ enum PacketType: UInt8 {
     case meta = 0
     case imu = 1
     case frame = 2
+    case depth = 3
+    case odometry = 4
 }
 
 extension Data {
@@ -52,7 +56,7 @@ final class Counter {
     }
 }
 
-final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
     // Tunables
     static let port: UInt16 = 5555
     static let targetFPS: Int32 = 30
@@ -88,6 +92,9 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let ciContext = CIContext()
     private var sessionConfigured = false
     private var statsTimer: Timer?
+    private var odometryPosition = SIMD3<Double>(repeating: 0)
+    private var odometryVelocity = SIMD3<Double>(repeating: 0)
+    private var odometryTimestamp: TimeInterval?
 
     private let camCount = Counter()
     private let imuCount = Counter()
@@ -168,7 +175,8 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if sessionConfigured { return true }
 
         guard
-            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+            let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
             let input = try? AVCaptureDeviceInput(device: device)
         else { return false }
 
@@ -189,6 +197,13 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
         session.addOutput(output)
 
+        let depthOutput = AVCaptureDepthDataOutput()
+        if session.canAddOutput(depthOutput) {
+            depthOutput.setDelegate(self, callbackQueue: camQueue)
+            depthOutput.isFilteringEnabled = true
+            session.addOutput(depthOutput)
+        }
+
         if let conn = output.connection(with: .video), conn.isCameraIntrinsicMatrixDeliverySupported {
             conn.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
@@ -207,6 +222,37 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
 
         sessionConfigured = true
         return true
+    }
+
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput,
+                         didOutput depthData: AVDepthData,
+                         timestamp: CMTime,
+                         connection: AVCaptureConnection) {
+        guard clientReady.get() == 1 else { return }
+        if pendingFrames.get() >= Self.maxPendingFrames {
+            dropCount.add()
+            return
+        }
+        let converted: AVDepthData
+        do {
+            converted = try depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        } catch {
+            return
+        }
+        let map = converted.depthDataMap
+        let width = CVPixelBufferGetWidth(map)
+        let height = CVPixelBufferGetHeight(map)
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return }
+        let count = width * height
+        let values = base.bindMemory(to: Float32.self, capacity: count)
+        var payload = Data(capacity: 8 + count * MemoryLayout<Float32>.size)
+        payload.appendInt(UInt32(width))
+        payload.appendInt(UInt32(height))
+        for index in 0..<count { payload.appendFloat(values[index]) }
+        pendingFrames.add()
+        send(.depth, ts: CMTimeGetSeconds(timestamp), payload: payload, isFrame: true)
     }
 
     func captureOutput(_ output: AVCaptureOutput,
@@ -265,10 +311,25 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             return
         }
         motion.deviceMotionUpdateInterval = 1.0 / Self.imuHz
+        odometryPosition = SIMD3<Double>(repeating: 0)
+        odometryVelocity = SIMD3<Double>(repeating: 0)
+        odometryTimestamp = nil
         motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: imuQueue) { [weak self] dm, _ in
             guard let self = self, let dm = dm else { return }
             self.imuCount.add()
             guard self.clientReady.get() == 1 else { return }
+
+            let dt = self.odometryTimestamp.map { max(0, min(dm.timestamp - $0, 0.1)) } ?? 0
+            let a = dm.userAcceleration
+            let r = dm.attitude.rotationMatrix
+            let worldAcceleration = SIMD3<Double>(
+                (Double(r.m11) * a.x + Double(r.m12) * a.y + Double(r.m13) * a.z) * 9.80665,
+                (Double(r.m21) * a.x + Double(r.m22) * a.y + Double(r.m23) * a.z) * 9.80665,
+                (Double(r.m31) * a.x + Double(r.m32) * a.y + Double(r.m33) * a.z) * 9.80665
+            )
+            self.odometryPosition += self.odometryVelocity * dt + 0.5 * worldAcceleration * dt * dt
+            self.odometryVelocity += worldAcceleration * dt
+            self.odometryTimestamp = dm.timestamp
 
             var p = Data(capacity: 13 * 8)
             p.appendDouble(dm.rotationRate.x)
@@ -286,6 +347,15 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             p.appendDouble(dm.attitude.quaternion.w)
             // CMDeviceMotion.timestamp is seconds since boot, same clock as camera PTS.
             self.send(.imu, ts: dm.timestamp, payload: p)
+
+            var odom = Data(capacity: 10 * 8)
+            for value in [self.odometryPosition.x, self.odometryPosition.y, self.odometryPosition.z,
+                          self.odometryVelocity.x, self.odometryVelocity.y, self.odometryVelocity.z,
+                          dm.attitude.quaternion.x, dm.attitude.quaternion.y,
+                          dm.attitude.quaternion.z, dm.attitude.quaternion.w] {
+                odom.appendDouble(value)
+            }
+            self.send(.odometry, ts: dm.timestamp, payload: odom)
         }
     }
 
@@ -346,6 +416,9 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             "resolution": "1280x720 (sensor orientation, landscape)",
             "fps": Int(Self.targetFPS),
             "imu_hz": Self.imuHz,
+            "depth": AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil,
+            "depth_format": "u32 width | u32 height | float32 metres[]",
+            "odometry_fields": ["px", "py", "pz", "vx", "vy", "vz", "q_x", "q_y", "q_z", "q_w"],
             "clock": "seconds since boot (shared by camera and IMU)",
             "imu_fields": [
                 "rot_x", "rot_y", "rot_z",
