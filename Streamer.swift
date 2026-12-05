@@ -73,6 +73,7 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published private(set) var imuRate = 0
     @Published private(set) var mbps = 0.0
     @Published private(set) var drops = 0
+    @Published private(set) var depthAvailable = false
 
     private let netQueue = DispatchQueue(label: "streamcam.net")
     private let camQueue = DispatchQueue(label: "streamcam.camera")
@@ -181,7 +182,10 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         else { return false }
 
         session.beginConfiguration()
-        session.sessionPreset = .hd1280x720
+        let hasLiDAR = device.deviceType == .builtInLiDARDepthCamera
+        // LiDAR depth delivery is not supported with every video preset. The
+        // photo preset keeps the RGB and depth outputs in a compatible format.
+        session.sessionPreset = hasLiDAR ? .photo : .hd1280x720
         guard session.canAddInput(input) else {
             session.commitConfiguration()
             return false
@@ -198,10 +202,12 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         session.addOutput(output)
 
         let depthOutput = AVCaptureDepthDataOutput()
-        if session.canAddOutput(depthOutput) {
+        if hasLiDAR && session.canAddOutput(depthOutput) {
             depthOutput.setDelegate(self, callbackQueue: camQueue)
             depthOutput.isFilteringEnabled = true
             session.addOutput(depthOutput)
+            depthOutput.connection(with: .depthData)?.isEnabled = true
+            depthAvailable = true
         }
 
         if let conn = output.connection(with: .video), conn.isCameraIntrinsicMatrixDeliverySupported {
@@ -221,6 +227,9 @@ final class Streamer: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
 
         sessionConfigured = true
+        if hasLiDAR && !depthAvailable {
+            message = "LiDAR depth output unavailable"
+        }
         return true
     }
 
